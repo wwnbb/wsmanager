@@ -28,6 +28,14 @@ const DefaultReadLimit int64 = 16 << 20
 // newer connection is authoritative and is not torn down.
 var ErrConnectionReplaced = errors.New("websocket connection replaced")
 
+// ErrNotConnected is returned by SendRequest when there is no connected socket
+// to write on: nothing was written.
+var ErrNotConnected = errors.New("websocket not connected")
+
+// sendRequestErrHook, set only by in-package tests, runs after a failed write
+// and before SendRequest inspects the current generation.
+var sendRequestErrHook func()
+
 // DisconnectEvent is delivered on DisconnectSig to describe why a connection
 // tore down. Reason is a short human-readable string; Err is the best-effort
 // underlying error (nil for intentional close or when no specific error applies).
@@ -52,6 +60,7 @@ type WSManager struct {
 	// its buffer is full. Queued frames remain readable after Close. An in-flight
 	// frame blocked on send is dropped when the connection context is canceled;
 	// callers need not drain DataCh for Wait to return.
+	// While the reader is blocked, WSConnection.ReadBackpressured reports true.
 	DataCh chan ReceivedFrame
 
 	// DisconnectSig receives one event for every successful transition to
@@ -70,6 +79,8 @@ type WSManager struct {
 	connectMu  sync.Mutex
 	cfgMu      sync.RWMutex
 	readLimit  int64 // complete inbound message limit; guarded by cfgMu
+
+	writeTimeout time.Duration // guarded by cfgMu
 
 	nextConnID atomic.Uint64
 
@@ -188,6 +199,38 @@ func (m *WSManager) applyReadLimitLocked(conn *WSConnection) {
 		return
 	}
 	conn.conn.SetReadLimit(m.readLimit)
+}
+
+// SetWriteTimeout sets the bound on WriteJSON and SendRequest (write-lock wait
+// plus write); d must be positive. It applies to the current connection and
+// to later ones. A request whose write started and failed tears the
+// connection down (SendRequest); one that only waited for the write lock
+// returns ErrWriteLockWait and leaves it alone.
+func (m *WSManager) SetWriteTimeout(d time.Duration) error {
+	if d <= 0 {
+		return fmt.Errorf("invalid write timeout: %v (must be positive)", d)
+	}
+	m.cfgMu.Lock()
+	m.writeTimeout = d
+	m.connMu.RLock()
+	conn := m.conn
+	m.connMu.RUnlock()
+	if conn != nil {
+		conn.writeTimeout.Store(int64(d))
+	}
+	m.cfgMu.Unlock()
+	return nil
+}
+
+// WriteTimeout returns the current write timeout (DefaultWriteTimeout unless
+// SetWriteTimeout changed it).
+func (m *WSManager) WriteTimeout() time.Duration {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	if m.writeTimeout <= 0 {
+		return DefaultWriteTimeout
+	}
+	return m.writeTimeout
 }
 
 func (m *WSManager) GetReqId(topic string) string {
@@ -335,6 +378,7 @@ func NewWSManager(url string, parentCtx context.Context, logger *slog.Logger, da
 		ctx:           ctx,
 		ctxCancel:     cancel,
 		readLimit:     DefaultReadLimit,
+		writeTimeout:  DefaultWriteTimeout,
 		DataCh:        make(chan ReceivedFrame, chSz),
 		DisconnectSig: make(chan DisconnectEvent, 1),
 		pinger:        NewDefaultPinger(),
@@ -508,16 +552,26 @@ func (m *WSManager) Connect() error {
 	pinger := m.getPinger()
 
 	conn := &WSConnection{
-		conn:    wsConn,
-		ctx:     connCtx,
-		cancel:  cancel,
-		writeMu: sync.Mutex{},
-		pinger:  pinger,
+		conn:   wsConn,
+		ctx:    connCtx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+		pinger: pinger,
+	}
+	conn.onWriteError = func(err error) {
+		// The caller gets err back and logs it (SendRequest does); the
+		// disconnect event carries it too, so this is not logged again.
+		m.Logger().Debug("websocket write failed, dropping connection", "error", err)
+		// No Pinger.Stop: the write may come from the pinger goroutine, where a
+		// Stop that waits for Start would stall; cancelling ctx ends Start.
+		m.failConnectionLocked(conn, "connection lost", false, err)
 	}
 	m.setConn(conn)
-	// Apply limit under cfgMu so a concurrent SetReadLimit cannot race to a stale value.
+	// Apply limits under cfgMu so a concurrent SetReadLimit/SetWriteTimeout
+	// cannot race to a stale value.
 	m.cfgMu.RLock()
 	m.applyReadLimitLocked(conn)
+	conn.writeTimeout.Store(int64(m.writeTimeout))
 	m.cfgMu.RUnlock()
 
 	// Register workers once before Connected is visible; never Add after Start.
@@ -629,6 +683,11 @@ func (m *WSManager) readMessages(conn *WSConnection) {
 
 	dataChFullLogged := false
 	dataChFullLogAt := time.Time{}
+	logDelivered := func(frame ReceivedFrame) {
+		if logger.Enabled(context.Background(), slog.LevelDebug) {
+			logger.Debug("received message", "type", frame.Type, "data", string(frame.Data))
+		}
+	}
 
 loop:
 	for {
@@ -682,31 +741,35 @@ loop:
 				return
 			}
 
-			dataChLen := len(m.DataCh)
-			dataChCap := cap(m.DataCh)
-			if dataChLen == dataChCap {
-				// Log at most once per 10s while saturated to avoid flooding
-				// when the buffer oscillates between full and nearly full.
-				now := time.Now()
-				if !dataChFullLogged || now.Sub(dataChFullLogAt) >= 10*time.Second {
-					logger.Warn("DataCh buffer full; applying websocket read backpressure",
-						"queued", dataChLen, "capacity", dataChCap)
-					dataChFullLogAt = now
-				}
-				dataChFullLogged = true
-			} else {
+			select {
+			case m.DataCh <- frame:
 				dataChFullLogged = false
+				logDelivered(frame)
+				return
+			default:
 			}
+
+			// DataCh full: lossless backpressure. Log at most once per 10s while
+			// saturated to avoid flooding when the buffer oscillates between
+			// full and nearly full.
+			now := time.Now()
+			if !dataChFullLogged || now.Sub(dataChFullLogAt) >= 10*time.Second {
+				logger.Warn("DataCh buffer full; applying websocket read backpressure",
+					"queued", len(m.DataCh), "capacity", cap(m.DataCh))
+				dataChFullLogAt = now
+			}
+			dataChFullLogged = true
+
+			conn.readBlockedDeliveries.Add(1)
+			conn.readBlockedSince.Store(now.UnixNano())
+			defer conn.readBlockedSince.Store(0)
 
 			// Cancellation wins over a blocked DataCh send: drop this in-flight frame.
 			select {
 			case m.DataCh <- frame:
-				if logger.Enabled(context.Background(), slog.LevelDebug) {
-					logger.Debug("received message", "type", frame.Type, "data", string(frame.Data))
-				}
+				logDelivered(frame)
 			case <-conn.ctx.Done():
 				logger.Debug("dropping in-flight frame on connection cancel")
-				return
 			}
 		}()
 	}
@@ -735,32 +798,87 @@ func (m *WSManager) Close() error {
 }
 
 func (m *WSManager) SendRequest(v any) error {
+	_, err := m.sendRequest(nil, v)
+	return err
+}
+
+// SendRequestContext writes v like SendRequest. ctx, the write timeout and the
+// connection ctx bound the write-lock wait and the write; whichever ends first
+// stops it. A nil ctx means the write timeout alone.
+//
+// When the write succeeds it returns the done channel of the connection the
+// message was written on (see WSConnection.Done): a caller waiting for the
+// answer correlates it with that generation and fails at once when the
+// connection goes down instead of waiting for its own timeout.
+//
+// done is nil whenever err is non-nil; classify the outcome by the error, not
+// by done. ErrMarshal, ErrWriteLockWait and ErrNotConnected mean nothing was
+// written. Any other error (ErrConnectionReplaced without ErrWriteLockWait
+// included) means the write may have started: the peer may have received the
+// message, and the connection has been torn down.
+func (m *WSManager) SendRequestContext(ctx context.Context, v any) (<-chan struct{}, error) {
+	return m.sendRequest(ctx, v)
+}
+
+// sendRequest writes v on the current connection. A nil ctx leaves the write
+// to the write timeout.
+func (m *WSManager) sendRequest(ctx context.Context, v any) (<-chan struct{}, error) {
 	// Coherent snapshot: capture the connection pointer once, then validate state.
 	conn := m.getConn()
 	if state := m.GetConnState(); state != states.StateConnected {
-		return fmt.Errorf("websocket not connected, current state: %s", state.String())
+		return nil, fmt.Errorf("%w, current state: %s", ErrNotConnected, state.String())
 	}
 	if conn == nil {
-		return fmt.Errorf("websocket connection is nil")
+		return nil, fmt.Errorf("%w: connection is nil", ErrNotConnected)
 	}
 
-	err := conn.WriteJSON(v)
+	var err error
+	if ctx == nil {
+		err = conn.WriteJSON(v)
+	} else {
+		wctx, cancel := context.WithTimeout(ctx, m.WriteTimeout())
+		defer cancel()
+		err = conn.WriteJSONContext(wctx, v)
+	}
 	if err != nil {
-		m.Logger().Error("failed to send message", "error", err)
-		// If the snapshot was replaced by a newer generation, the new connection
-		// is authoritative: do not tear it down. Report a distinct error so
-		// callers can distinguish a race-driven write loss from a real failure.
-		cur := m.getConn()
-		if cur != nil && cur.id != conn.id {
-			return fmt.Errorf("%w", ErrConnectionReplaced)
-		}
-		// cur == nil (closed) or cur.id == conn.id (genuine write error on the
-		// current connection): tear down this generation only.
-		m.failConnection(conn, "connection lost", err)
+		return nil, m.sendRequestError(conn, err)
+	}
+
+	m.Logger().Debug("sent message")
+	return conn.Done(), nil
+}
+
+// sendRequestError logs a failed write once and tears the generation down
+// unless the failure happened before anything was written.
+func (m *WSManager) sendRequestError(conn *WSConnection, err error) error {
+	if errors.Is(err, ErrMarshal) {
+		m.Logger().Error("message not sent: marshal failed", "error", err)
 		return fmt.Errorf("failed to send message: %w", err)
 	}
-
-	logger := m.Logger()
-	logger.Debug("sent message")
-	return nil
+	if sendRequestErrHook != nil {
+		sendRequestErrHook()
+	}
+	cur := m.getConn()
+	replaced := cur != nil && cur.id != conn.id
+	// Only waited for the write lock: nothing was written, whatever happened
+	// to the connection meanwhile. The lock holder is bounded by its own
+	// deadline and tears down if its write fails.
+	if errors.Is(err, ErrWriteLockWait) {
+		m.Logger().Warn("message not sent: write lock not acquired", "error", err, "replaced", replaced)
+		if replaced {
+			return fmt.Errorf("failed to send message: %w: %w", ErrConnectionReplaced, err)
+		}
+		return fmt.Errorf("failed to send message: %w", err)
+	}
+	m.Logger().Error("failed to send message", "error", err)
+	// If the snapshot was replaced by a newer generation, the new connection
+	// is authoritative: do not tear it down. Report a distinct error so
+	// callers can distinguish a race-driven write loss from a real failure.
+	if replaced {
+		return fmt.Errorf("%w", ErrConnectionReplaced)
+	}
+	// cur == nil (closed) or cur.id == conn.id (genuine write error on the
+	// current connection): tear down this generation only.
+	m.failConnection(conn, "connection lost", err)
+	return fmt.Errorf("failed to send message: %w", err)
 }

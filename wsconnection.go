@@ -1,14 +1,17 @@
 package wsmanager
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 
 	"github.com/wwnbb/wsmanager/states"
 )
@@ -23,18 +26,56 @@ const pingerStopTimeout = 5 * time.Second
 // Close/failConnection cannot block indefinitely on a mute peer.
 const closeHandshakeTimeout = 5 * time.Second
 
+// DefaultWriteTimeout bounds WriteJSON and SendRequest (write-lock wait plus
+// write) unless SetWriteTimeout overrides it. It is shorter than the 10s a
+// caller typically allows a request to take an answer: a write that cannot
+// start within it fails with ErrWriteLockWait, nothing written, instead of
+// reaching the wire after the caller gave up.
+const DefaultWriteTimeout = 5 * time.Second
+
+// ErrWriteLockWait wraps why a write was not started: the write lock was not
+// acquired in time, or too little of the deadline was left once it was.
+// Nothing was written and the connection was not touched.
+var ErrWriteLockWait = errors.New("websocket write lock not acquired")
+
+// ErrMarshal wraps a JSON encoding error: nothing was written and the
+// connection was not touched.
+var ErrMarshal = errors.New("websocket message marshal failed")
+
+// minWriteBudget is the deadline that must remain once the write lock is
+// held, capped at half the budget seen on entry so short budgets still work.
+// A deadline hit mid-write closes the connection, so such a write is not
+// started.
+const minWriteBudget = 100 * time.Millisecond
+
 type WSConnection struct {
 	conn *websocket.Conn
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	writeMu sync.Mutex
+	// done is closed when the connection goes down, before its ctx ends. It
+	// identifies the connection generation: a waiter that took it with a
+	// request written on this connection learns at once when that connection
+	// can no longer deliver the answer.
+	done     chan struct{}
+	doneOnce sync.Once
+
+	// writeSem is a 1-slot write lock whose waiters can give up on ctx.
+	writeOnce    sync.Once
+	writeSem     chan struct{}
+	writeTimeout atomic.Int64 // ns; 0 means DefaultWriteTimeout
+	// onWriteError tears the generation down after a failed WriteJSONContext
+	// write; set by Connect.
+	onWriteError func(error)
 
 	// id uniquely identifies this connection instance for stale-teardown guards.
 	id uint64
 	// pinger is snapshotted at connect time so teardown stops the correct instance.
 	pinger Pinger
+
+	readBlockedSince      atomic.Int64 // UnixNano; 0 while the reader is not blocked on DataCh
+	readBlockedDeliveries atomic.Uint64
 }
 
 // ReceivedFrame is one complete WebSocket message. ReceivedAt is captured
@@ -45,31 +86,191 @@ type ReceivedFrame struct {
 	ReceivedAt time.Time
 }
 
+// Done returns a channel closed when the connection goes down, or nil when it
+// was never created. A request written on the connection can no longer be
+// answered after this closes; whether the peer received it is unknown.
+func (c *WSConnection) Done() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	return c.done
+}
+
+func (c *WSConnection) closeDone() {
+	if c == nil {
+		return
+	}
+	c.doneOnce.Do(func() {
+		if c.done != nil {
+			close(c.done)
+		}
+	})
+}
+
+// WriteJSON writes v as one JSON text frame, byte-identical to wsjson.Write
+// (trailing newline included). The write timeout (SetWriteTimeout) and the
+// connection ctx bound the write-lock wait and the write; v is encoded before
+// either starts.
 func (c *WSConnection) WriteJSON(v any) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	ctx, cancel := context.WithTimeout(c.ctx, time.Minute)
+	b, err := marshalJSON(v)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(c.baseCtx(), c.writeTimeoutValue())
 	defer cancel()
+	return c.writeMessage(ctx, b)
+}
 
-	return wsjson.Write(ctx, c.conn, v)
+// WriteJSONContext writes v like WriteJSON; ctx and the connection ctx bound
+// the write-lock wait and the write. ErrMarshal and ErrWriteLockWait mean
+// nothing was written and the connection is left alone. Any other error
+// means the write started and failed: an I/O error or a deadline hit
+// mid-write leaves the socket closed by coder/websocket, its internal
+// lock-wait expiry does not; the generation is torn down either way.
+func (c *WSConnection) WriteJSONContext(ctx context.Context, v any) error {
+	b, err := marshalJSON(v)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := c.withConnCtx(ctx)
+	defer cancel()
+	err = c.writeMessage(ctx, b)
+	if err != nil && !errors.Is(err, ErrWriteLockWait) && c.onWriteError != nil && c.baseCtx().Err() == nil {
+		c.onWriteError(err)
+	}
+	return err
 }
 
 // WriteText writes data verbatim as one text frame, for protocols whose
-// heartbeat is not JSON, such as the bare "ping" string of OKX.
+// heartbeat is not JSON, such as the bare "ping" string of OKX. ctx and the
+// connection ctx bound the write-lock wait; ctx bounds the write.
 func (c *WSConnection) WriteText(ctx context.Context, data []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	lockCtx, cancel := c.withConnCtx(ctx)
+	defer cancel()
+	if err := c.lockWrite(lockCtx); err != nil {
+		return err
+	}
+	defer c.unlockWrite()
 	return c.conn.Write(ctx, websocket.MessageText, data)
 }
 
-// writeJSONWithCtx is the pinger entry point: it serializes payload under
-// writeMu but uses the caller-supplied ctx as the per-attempt deadline budget
-// instead of WriteJSON's fixed time.Minute. Not exported: pinger-only.
+// writeJSONWithCtx is the DefaultPinger entry point: ctx is the per-attempt
+// budget for the lock wait and the write. Failures go to the caller only;
+// DefaultPinger reports them through onError.
 func (c *WSConnection) writeJSONWithCtx(ctx context.Context, v any) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return wsjson.Write(ctx, c.conn, v)
+	b, err := marshalJSON(v)
+	if err != nil {
+		return err
+	}
+	return c.writeMessage(ctx, b)
+}
+
+func (c *WSConnection) writeMessage(ctx context.Context, b []byte) error {
+	if err := c.lockWrite(ctx); err != nil {
+		return err
+	}
+	defer c.unlockWrite()
+	return c.conn.Write(ctx, websocket.MessageText, b)
+}
+
+// marshalJSON encodes v with the same json.Encoder as wsjson.Write (HTML
+// escaping, trailing newline), so frames stay byte-identical.
+func marshalJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(v); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrMarshal, err)
+	}
+	return buf.Bytes(), nil
+}
+
+func (c *WSConnection) lockWrite(ctx context.Context) error {
+	c.writeOnce.Do(func() { c.writeSem = make(chan struct{}, 1) })
+	deadline, hasDeadline := ctx.Deadline()
+	need := minWriteBudget
+	if hasDeadline {
+		need = min(need, time.Until(deadline)/2)
+	}
+	select {
+	case c.writeSem <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrWriteLockWait, ctx.Err())
+	}
+	// coder/websocket closes the connection when the write ctx ends during a
+	// write, so a ctx that expired, or nearly did, while we were acquiring must
+	// not reach it.
+	if err := ctx.Err(); err != nil {
+		c.unlockWrite()
+		return fmt.Errorf("%w: %w", ErrWriteLockWait, err)
+	}
+	if hasDeadline && time.Until(deadline) < need {
+		c.unlockWrite()
+		return fmt.Errorf("%w: %w: under %v left", ErrWriteLockWait, context.DeadlineExceeded, need)
+	}
+	return nil
+}
+
+func (c *WSConnection) unlockWrite() {
+	select {
+	case <-c.writeSem:
+	default:
+		panic("wsmanager: write lock released while not held")
+	}
+}
+
+func (c *WSConnection) baseCtx() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+// withConnCtx derives a ctx that also ends with the connection ctx.
+func (c *WSConnection) withConnCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	if c.ctx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(c.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (c *WSConnection) writeTimeoutValue() time.Duration {
+	if d := time.Duration(c.writeTimeout.Load()); d > 0 {
+		return d
+	}
+	return DefaultWriteTimeout
+}
+
+// ReadBackpressured reports whether the reader is blocked delivering a frame
+// to a full DataCh. Meanwhile no further frames are read, so
+// Pinger.HandleMessage cannot see replies.
+func (c *WSConnection) ReadBackpressured() bool {
+	return c != nil && c.readBlockedSince.Load() != 0
+}
+
+// ReadBackpressureSince returns when the current blocked delivery to DataCh
+// started, or the zero Time when the reader is not blocked.
+func (c *WSConnection) ReadBackpressureSince() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	if ns := c.readBlockedSince.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Time{}
+}
+
+// ReadBlockedDeliveries counts frames whose delivery to a full DataCh had to
+// block on this connection; a change across an interval means the reader
+// stalled in it.
+func (c *WSConnection) ReadBlockedDeliveries() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.readBlockedDeliveries.Load()
 }
 
 func (m *WSManager) GetConnState() states.ConnectionState {
@@ -87,6 +288,10 @@ func closeDetachedConn(conn *WSConnection, closeCode websocket.StatusCode, reaso
 	if conn == nil {
 		return
 	}
+	// Fail the requests waiting on this connection first: the answer can no
+	// longer arrive, and the caller must learn that before any teardown work
+	// that may block.
+	conn.closeDone()
 	// Cancel first so Stop (when used) may wait for Start to observe ctx done.
 	if conn.cancel != nil {
 		conn.cancel()

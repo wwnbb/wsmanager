@@ -142,11 +142,11 @@ func TestFailConnectionOnlyMatchesCurrentIdentity(t *testing.T) {
 	}
 }
 
-// TestSendRequestReturnsErrConnectionReplaced exercises the race where a
-// SendRequest snapshot is superseded by a newer connection generation while
-// the write is in flight. The stale write must report ErrConnectionReplaced
-// and must not tear down the new (authoritative) connection.
-func TestSendRequestReturnsErrConnectionReplaced(t *testing.T) {
+// TestStaleSendRequestLockWaitDoesNotTouchNewConnection: a SendRequest
+// waiting for the write lock of a connection that is then replaced gives up
+// when that connection's ctx ends, writes nothing, and cannot tear down the
+// newer generation.
+func TestStaleSendRequestLockWaitDoesNotTouchNewConnection(t *testing.T) {
 	_, url := startEchoServer(t)
 
 	ctx := context.Background()
@@ -163,8 +163,11 @@ func TestSendRequestReturnsErrConnectionReplaced(t *testing.T) {
 	}
 	oldID := oldConn.id
 
-	// Hold writeMu so SendRequest blocks inside WriteJSON on the stale conn.
-	oldConn.writeMu.Lock()
+	// Hold the write lock so SendRequest waits for it on the stale conn.
+	if err := oldConn.lockWrite(context.Background()); err != nil {
+		t.Fatalf("lockWrite: %v", err)
+	}
+	defer oldConn.unlockWrite()
 
 	var (
 		sendErr  error
@@ -176,7 +179,7 @@ func TestSendRequestReturnsErrConnectionReplaced(t *testing.T) {
 	}()
 
 	// Let the SendRequest goroutine capture oldConn, pass the state check,
-	// and block on oldConn.writeMu (held by the test) inside WriteJSON.
+	// and wait for the write lock held by the test.
 	time.Sleep(50 * time.Millisecond)
 
 	// Replace the generation: Close detaches oldConn, Connect installs gen N+1.
@@ -198,21 +201,17 @@ func TestSendRequestReturnsErrConnectionReplaced(t *testing.T) {
 		t.Fatalf("state = %v, want Connected", m.GetConnState())
 	}
 
-	// Release the stale write: WriteJSON on the closed oldConn fails, and
-	// SendRequest must observe the newer generation and return ErrConnectionReplaced.
-	oldConn.writeMu.Unlock()
-
+	// Close ended oldConn's ctx, so the waiting SendRequest gave up without
+	// writing while the test still holds the lock.
 	select {
 	case <-sendDone:
 	case <-time.After(5 * time.Second):
-		t.Fatal("SendRequest did not return after writeMu unlock")
+		t.Fatal("SendRequest kept waiting for the write lock of a closed connection")
 	}
-
-	if sendErr == nil {
-		t.Fatal("expected SendRequest error, got nil")
-	}
-	if !errors.Is(sendErr, ErrConnectionReplaced) {
-		t.Fatalf("sendErr = %v, want ErrConnectionReplaced", sendErr)
+	// Nothing was written, so the error is a definite non-send whether or not
+	// the newer generation was already installed.
+	if !errors.Is(sendErr, ErrWriteLockWait) {
+		t.Fatalf("sendErr = %v, want ErrWriteLockWait", sendErr)
 	}
 
 	// The new connection must remain alive and usable.

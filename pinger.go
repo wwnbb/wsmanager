@@ -16,7 +16,10 @@ const (
 )
 
 // Pinger manages application-level keepalive for a single connection generation.
-// Stop may block; the manager bounds it with a watchdog timeout of pingerStopTimeout.
+// Start must return once ctx (the connection ctx) is done: teardowns that
+// originate in the pinger goroutine, failed WriteJSONContext writes included,
+// cancel ctx without calling Stop. Stop may block; the manager bounds it with
+// a watchdog timeout of pingerStopTimeout.
 type Pinger interface {
 	Start(ctx context.Context, conn *WSConnection, logger *slog.Logger, reqIdFunc func(topic string) string, onError func())
 	HandleMessage(
