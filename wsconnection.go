@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -112,13 +113,14 @@ func (c *WSConnection) closeDone() {
 // connection ctx bound the write-lock wait and the write; v is encoded before
 // either starts.
 func (c *WSConnection) WriteJSON(v any) error {
-	b, err := marshalJSON(v)
+	f, err := marshalJSON(v)
 	if err != nil {
 		return err
 	}
+	defer f.release()
 	ctx, cancel := context.WithTimeout(c.baseCtx(), c.writeTimeoutValue())
 	defer cancel()
-	return c.writeMessage(ctx, b)
+	return c.writeMessage(ctx, f.bytes())
 }
 
 // WriteJSONContext writes v like WriteJSON; ctx and the connection ctx bound
@@ -128,13 +130,14 @@ func (c *WSConnection) WriteJSON(v any) error {
 // mid-write leaves the socket closed by coder/websocket, its internal
 // lock-wait expiry does not; the generation is torn down either way.
 func (c *WSConnection) WriteJSONContext(ctx context.Context, v any) error {
-	b, err := marshalJSON(v)
+	f, err := marshalJSON(v)
 	if err != nil {
 		return err
 	}
+	defer f.release()
 	ctx, cancel := c.withConnCtx(ctx)
 	defer cancel()
-	err = c.writeMessage(ctx, b)
+	err = c.writeMessage(ctx, f.bytes())
 	if err != nil && !errors.Is(err, ErrWriteLockWait) && c.onWriteError != nil && c.baseCtx().Err() == nil {
 		c.onWriteError(err)
 	}
@@ -158,11 +161,12 @@ func (c *WSConnection) WriteText(ctx context.Context, data []byte) error {
 // budget for the lock wait and the write. Failures go to the caller only;
 // DefaultPinger reports them through onError.
 func (c *WSConnection) writeJSONWithCtx(ctx context.Context, v any) error {
-	b, err := marshalJSON(v)
+	f, err := marshalJSON(v)
 	if err != nil {
 		return err
 	}
-	return c.writeMessage(ctx, b)
+	defer f.release()
+	return c.writeMessage(ctx, f.bytes())
 }
 
 func (c *WSConnection) writeMessage(ctx context.Context, b []byte) error {
@@ -173,14 +177,78 @@ func (c *WSConnection) writeMessage(ctx context.Context, b []byte) error {
 	return c.conn.Write(ctx, websocket.MessageText, b)
 }
 
-// marshalJSON encodes v with the same json.Encoder as wsjson.Write (HTML
-// escaping, trailing newline), so frames stay byte-identical.
-func marshalJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(v); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrMarshal, err)
+const (
+	// initialJSONBufferSize holds a Bybit or Binance order request without
+	// growing; a larger frame grows the buffer as it encodes.
+	initialJSONBufferSize = 512
+	// maxPooledJSONBuffer caps the capacity of a buffer returned to
+	// jsonBufPool: a frame that grew past it is left to the GC so one large
+	// message cannot pin memory for the life of the process.
+	maxPooledJSONBuffer = 64 << 10
+)
+
+// jsonBufferPool recycles the buffers frames are encoded into. Every
+// WriteJSON, WriteJSONContext and pinger ping encodes into one of them.
+type jsonBufferPool struct {
+	pool sync.Pool
+}
+
+var jsonBufPool = &jsonBufferPool{}
+
+// jsonV1Options is the option set json.NewEncoder holds internally, shared
+// read-only: a package-level slice keeps MarshalWrite from allocating one per
+// encode.
+var jsonV1Options = []jsonv2.Options{json.DefaultOptionsV1()}
+
+func (p *jsonBufferPool) get() *bytes.Buffer {
+	if b, ok := p.pool.Get().(*bytes.Buffer); ok {
+		return b
 	}
-	return buf.Bytes(), nil
+	return bytes.NewBuffer(make([]byte, 0, initialJSONBufferSize))
+}
+
+// put returns b to the pool, reporting whether the pool took it: a buffer
+// grown past maxPooledJSONBuffer is dropped instead.
+func (p *jsonBufferPool) put(b *bytes.Buffer) bool {
+	if b.Cap() > maxPooledJSONBuffer {
+		return false
+	}
+	b.Reset()
+	p.pool.Put(b)
+	return true
+}
+
+// jsonFrame is one encoded frame living in a pooled buffer. Release it once
+// the bytes reached the socket: coder/websocket consumes the payload before
+// conn.Write returns, so the buffer is free to be reused then.
+type jsonFrame struct {
+	buf *bytes.Buffer
+}
+
+func (f jsonFrame) bytes() []byte { return f.buf.Bytes() }
+
+func (f jsonFrame) release() {
+	if f.buf != nil {
+		jsonBufPool.put(f.buf)
+	}
+}
+
+// marshalJSON encodes v into a pooled buffer with the bytes json.Encoder.Encode
+// (and so wsjson.Write) produces: HTML and U+2028/U+2029 escaping, sorted map
+// keys, MarshalJSON/MarshalText methods, nil slices and maps as null, and the
+// trailing newline. encoding/json v1 is encoding/json/v2 plus
+// json.DefaultOptionsV1, so the frames are identical and a write allocates no
+// buffer. The caller must release the frame once the write is done.
+// The identity is to the Go 1.27 encoding/json (jsonv2 experiment on by default).
+func marshalJSON(v any) (jsonFrame, error) {
+	buf := jsonBufPool.get()
+	if err := jsonv2.MarshalWrite(buf, v, jsonV1Options...); err != nil {
+		jsonBufPool.put(buf)
+		return jsonFrame{}, fmt.Errorf("%w: %w", ErrMarshal, err)
+	}
+	// MarshalWrite leaves the newline off; json.Encoder appends it.
+	buf.WriteByte('\n')
+	return jsonFrame{buf: buf}, nil
 }
 
 func (c *WSConnection) lockWrite(ctx context.Context) error {
