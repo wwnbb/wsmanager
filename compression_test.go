@@ -160,6 +160,17 @@ func roundTrip(t *testing.T, wsm *wsmanager.WSManager, want string) {
 	}
 }
 
+// hasCompressionOffer reports whether any recorded handshake offered
+// permessage-deflate.
+func hasCompressionOffer(offers []string) bool {
+	for _, offer := range offers {
+		if strings.Contains(offer, "permessage-deflate") {
+			return true
+		}
+	}
+	return false
+}
+
 // With CompressionNoContextTakeover the handshake offers permessage-deflate
 // with both no_context_takeover parameters, the server accepts it, and large
 // messages round-trip in both directions through the compressed connection.
@@ -334,6 +345,34 @@ func TestSetCompressionWhileConnectedAppliesToNextDial(t *testing.T) {
 	roundTrip(t, wsm, "after-reconnect")
 }
 
+// SetDialContext and SetCompression compose: the dial opens the address the
+// caller chose and the handshake still offers the configured compression.
+func TestSetDialContextAndCompressionDialTogether(t *testing.T) {
+	server, store := compressionServer(t, websocket.CompressionNoContextTakeover, echoHandler)
+	defer server.Close()
+
+	// The URL host does not resolve: only SetDialContext can reach the server.
+	wsm := wsmanager.NewWSManager("ws://wsmanager.invalid/ws", context.Background(), seturlTestLogger())
+	wsm.SetDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, server.Listener.Addr().String())
+	})
+	wsm.SetCompression(websocket.CompressionNoContextTakeover)
+	if err := wsm.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer wsm.Close()
+
+	offers, accepted := store.wait(t, 1)
+	if !strings.Contains(offers[0], "permessage-deflate") {
+		t.Fatalf("handshake offer = %q, want permessage-deflate", offers[0])
+	}
+	if !strings.Contains(accepted[0], "permessage-deflate") {
+		t.Fatalf("server answer = %q, want permessage-deflate", accepted[0])
+	}
+	roundTrip(t, wsm, "dialed-and-compressed")
+}
+
 // -race regression: SetCompression is serialized with Connect and Close
 // through connectMu and leaves the manager usable with the mode installed.
 func TestSetCompressionConcurrentWithConnectAndClose(t *testing.T) {
@@ -365,13 +404,16 @@ func TestSetCompressionConcurrentWithConnectAndClose(t *testing.T) {
 		wsm.Wait()
 
 		// The mode set during the race is stored: the next dial offers it.
+		// A dial cut short by Close can record its (deflate-less) offer after
+		// this snapshot, so scan every offer recorded from here on instead of
+		// assuming the final Connect's offer comes first.
 		before, _ := store.snapshot()
 		if err := wsm.Connect(); err != nil {
 			t.Fatalf("iteration %d: final Connect: %v", i, err)
 		}
 		offers, _ := store.wait(t, len(before)+1)
-		if offer := offers[len(before)]; !strings.Contains(offer, "permessage-deflate") {
-			t.Fatalf("iteration %d: final handshake offer = %q, want permessage-deflate", i, offer)
+		if !hasCompressionOffer(offers[len(before):]) {
+			t.Fatalf("iteration %d: handshake offers after the race = %q, want one with permessage-deflate", i, offers[len(before):])
 		}
 		if err := wsm.Close(); err != nil {
 			t.Fatalf("iteration %d: final Close: %v", i, err)

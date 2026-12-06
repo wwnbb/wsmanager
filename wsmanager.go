@@ -497,6 +497,14 @@ func (m *WSManager) SetHeader(header http.Header) {
 	m.header = header.Clone()
 }
 
+// SetDialContext sets how later dials open the TCP connection, such as to
+// one chosen address of the host. TLS still verifies the URL's host name.
+func (m *WSManager) SetDialContext(dial func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	m.connectMu.Lock()
+	defer m.connectMu.Unlock()
+	m.transport.DialContext = dial
+}
+
 // SetCompression sets the permessage-deflate mode offered by every later dial,
 // such as websocket.CompressionNoContextTakeover for exchanges that require
 // compressed WebSocket handshakes (XT).
