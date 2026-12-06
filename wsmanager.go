@@ -91,6 +91,9 @@ type WSManager struct {
 	transport  *http.Transport
 	// header is sent with every dial request; guarded by connectMu.
 	header http.Header
+	// compressionMode is offered on every dial request; guarded by connectMu.
+	// The zero value (websocket.CompressionDisabled) sends no offer.
+	compressionMode websocket.CompressionMode
 
 	pinger Pinger
 }
@@ -494,6 +497,20 @@ func (m *WSManager) SetHeader(header http.Header) {
 	m.header = header.Clone()
 }
 
+// SetCompression sets the permessage-deflate mode offered by every later dial,
+// such as websocket.CompressionNoContextTakeover for exchanges that require
+// compressed WebSocket handshakes (XT).
+//
+// Like SetHeader it is legal in any state and takes connectMu: a connected
+// socket keeps the mode it negotiated, and the new value applies from the next
+// dial on, including reconnects. websocket.CompressionDisabled (the default)
+// leaves the handshake untouched and offers no Sec-WebSocket-Extensions.
+func (m *WSManager) SetCompression(mode websocket.CompressionMode) {
+	m.connectMu.Lock()
+	defer m.connectMu.Unlock()
+	m.compressionMode = mode
+}
+
 func (m *WSManager) Connect() error {
 	m.connectMu.Lock()
 	defer m.connectMu.Unlock()
@@ -533,6 +550,9 @@ func (m *WSManager) Connect() error {
 	defer dialCancel()
 
 	opts := &websocket.DialOptions{HTTPClient: m.httpClient, HTTPHeader: m.header}
+	if m.compressionMode != websocket.CompressionDisabled {
+		opts.CompressionMode = m.compressionMode
+	}
 
 	wsConn, _, err := websocket.Dial(dialCtx, m.url, opts)
 	if err != nil {
